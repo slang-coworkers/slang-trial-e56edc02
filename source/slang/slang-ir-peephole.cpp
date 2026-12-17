@@ -10,6 +10,67 @@
 
 namespace Slang
 {
+// Convert `val` from its array type to `toType`, another array type with the same element
+// count, by unrolling into per-element casts and a `MakeArray`.
+//
+// Consider this user code (the `#13376` regression):
+//
+//     cbuffer Skin { row_major float4x4 bones[4]; }
+//     float3 skin(float4x4 b[4], ...);
+//     skin(bones, ...);
+//
+// The checker inserts a builtin cast from `matrix<float,4,4,RowMajor>[4]` to
+// `matrix<float,4,4,default>[4]`, which lowers to a `BuiltinCast` instruction because
+// `IRBuilder::emitCast` cannot express an array cast (arrays have `TypeCastStyle::Unknown`).
+// No target language has a cast syntax for a whole array either, so the faithful lowering is
+// element-wise: extract each element, cast it (for matrices that differ only in layout this is
+// a `FloatCast`/`IntCast` that every backend emits as an identity, because the layout only
+// affects memory packing, not the value), and rebuild the array. Nested arrays are converted
+// the same way, recursively.
+//
+// Returns null when the shapes cannot be converted element-wise (mismatched counts, or element
+// types that `emitCast` cannot convert), leaving any instructions already emitted to be
+// removed as dead code.
+static IRInst* _convertArrayElementsElementWise(
+    IRBuilder* builder,
+    IRArrayTypeBase* toType,
+    IRInst* val)
+{
+    auto fromType = as<IRArrayTypeBase>(val->getDataType());
+    if (!fromType)
+        return nullptr;
+
+    auto toCountLit = as<IRIntLit>(toType->getElementCount());
+    auto fromCountLit = as<IRIntLit>(fromType->getElementCount());
+    if (!toCountLit || !fromCountLit || toCountLit->getValue() != fromCountLit->getValue())
+        return nullptr;
+
+    auto toElemType = toType->getElementType();
+    auto fromElemType = fromType->getElementType();
+    if (isTypeEqual(toElemType, fromElemType))
+        return val;
+
+    List<IRInst*> elems;
+    auto count = (UInt)toCountLit->getValue();
+    for (UInt i = 0; i < count; ++i)
+    {
+        auto elem = builder->emitElementExtract(val, i);
+        IRInst* convertedElem = nullptr;
+        if (auto toElemArrayType = as<IRArrayTypeBase>(toElemType))
+        {
+            convertedElem = _convertArrayElementsElementWise(builder, toElemArrayType, elem);
+        }
+        else
+        {
+            convertedElem = builder->emitCast(toElemType, elem, false);
+        }
+        if (!convertedElem)
+            return nullptr;
+        elems.add(convertedElem);
+    }
+    return builder->emitMakeArray(toType, count, elems.getBuffer());
+}
+
 struct PeepholeContext : InstPassBase
 {
     PeepholeContext(IRModule* inModule)
@@ -1504,10 +1565,23 @@ struct PeepholeContext : InstPassBase
                             }
                         }
                     }
-                    // array -> vector
+                    // array -> array, when the element types differ in a way a per-element cast
+                    // can express (e.g. matrices that differ only in layout): unroll, because no
+                    // target language has a cast syntax for a whole array.
                     else if (auto fromArr = as<IRArrayTypeBase>(fromType))
                     {
-                        if (auto toVec = as<IRVectorType>(toType))
+                        if (auto toArr = as<IRArrayTypeBase>(toType))
+                        {
+                            auto newInst = _convertArrayElementsElementWise(&builder, toArr, val);
+                            if (newInst)
+                            {
+                                inst->replaceUsesWith(newInst);
+                                maybeRemoveOldInst(inst);
+                                changed = true;
+                            }
+                        }
+                        // array -> vector
+                        else if (auto toVec = as<IRVectorType>(toType))
                         {
                             if (isTypeEqual(fromArr->getElementType(), toVec->getElementType()))
                             {
