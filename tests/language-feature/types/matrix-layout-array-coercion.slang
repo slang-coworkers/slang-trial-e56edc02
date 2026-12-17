@@ -1,4 +1,4 @@
-// Regression for shader-slang/slang#13376: an array whose element matrices differ only in
+// Regression test: an array whose element matrices differ only in
 // `row_major`/`column_major` layout is coercible to a plain array of the same matrices, like the
 // matrices themselves.
 
@@ -140,7 +140,7 @@ float4 vertexMain(float3 positionInMesh : POSITION, uint i : BLENDINDICES) : SV_
 // CHECK: 0.0
 // CHECK: 0.0
 
-// Keep the #12992 behavior this regression test guards: the explicit layout still reaches the
+// Guard that the explicit layout still reaches the
 // SPIR-V decorations even though the array is now also coercible.
 // SPV: OpMemberDecorate {{.*}} ColMajor
 // SPV: OpMemberDecorate {{.*}} MatrixStride 16

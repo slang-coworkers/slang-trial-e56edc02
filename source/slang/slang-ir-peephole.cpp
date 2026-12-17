@@ -13,7 +13,7 @@ namespace Slang
 // Convert `val` from its array type to `toType`, another array type with the same element
 // count, by unrolling into per-element casts and a `MakeArray`.
 //
-// Consider this user code (the `#13376` regression):
+// Consider this user code:
 //
 //     cbuffer Skin { row_major float4x4 bones[4]; }
 //     float3 skin(float4x4 b[4], ...);
