@@ -1724,6 +1724,49 @@ bool SemanticsVisitor::isEnumToBuiltinScalarConversionEnabled(EnumDecl* enumDecl
     return translationUnit && translationUnit->sourceLanguage == SourceLanguage::HLSL;
 }
 
+// Returns true if `fromType` and `toType` denote the same matrices once their
+// row_major/column_major layouts are ignored: matrices with the same element
+// type and dimensions, or arrays with the same element count whose element
+// types also match this way (recursively, for nested arrays).
+//
+// Consider this user code:
+//
+//     cbuffer Skin { row_major float4x4 bones[4]; }
+//     float3 skin(float4x4 b[4], uint i, float3 p) { return mul(float4(p, 1), b[i]).xyz; }
+//     ...
+//     skin(bones, i, p);
+//
+// The `row_major` qualifier makes `bones` have type `matrix<float,4,4,RowMajor>[4]`, while `b`
+// has the default layout, but a layout qualifier only changes how a matrix is packed in memory
+// (e.g. where a cbuffer field lands), not the value it holds. These types are therefore the
+// same value with a different packing, and `_coerce` allows an implicit conversion between any
+// two of them. This predicate generalizes the matrix-only comparison to arrays the same way:
+// element counts must agree, and the elements must be layout-equivalent matrices.
+static bool _typesMatchUpToMatrixLayout(Type* fromType, Type* toType)
+{
+    for (;;)
+    {
+        auto fromArrayType = as<ArrayExpressionType>(fromType);
+        auto toArrayType = as<ArrayExpressionType>(toType);
+        if (!fromArrayType || !toArrayType)
+            break;
+        auto fromCount = fromArrayType->getElementCount();
+        auto toCount = toArrayType->getElementCount();
+        if (!fromCount || !toCount || !fromCount->equals(toCount))
+            return false;
+        fromType = fromArrayType->getElementType();
+        toType = toArrayType->getElementType();
+    }
+
+    auto fromMatrixType = as<MatrixExpressionType>(fromType);
+    auto toMatrixType = as<MatrixExpressionType>(toType);
+    if (!fromMatrixType || !toMatrixType)
+        return false;
+    return fromMatrixType->getElementType()->equals(toMatrixType->getElementType()) &&
+           fromMatrixType->getRowCount()->equals(toMatrixType->getRowCount()) &&
+           fromMatrixType->getColumnCount()->equals(toMatrixType->getColumnCount());
+}
+
 bool SemanticsVisitor::_coerce(
     CoercionSite site,
     Type* toType,
@@ -2312,30 +2355,23 @@ bool SemanticsVisitor::_coerce(
         }
     }
 
-    // matrix types with different layouts are convertible
-    if (auto fromMatrixType = as<MatrixExpressionType>(fromType))
+    // Matrix types with different layouts are convertible, and so are arrays of such matrices
+    // (the whole conversion only changes packing, never a value).
+    if (_typesMatchUpToMatrixLayout(fromType, toType))
     {
-        if (auto toMatrixType = as<MatrixExpressionType>(toType))
+        if (outCost)
         {
-            if (fromMatrixType->getElementType()->equals(toMatrixType->getElementType()) &&
-                fromMatrixType->getRowCount()->equals(toMatrixType->getRowCount()) &&
-                fromMatrixType->getColumnCount()->equals(toMatrixType->getColumnCount()))
-            {
-                if (outCost)
-                {
-                    *outCost = kConversionCost_MatrixLayout;
-                }
-                if (outToExpr)
-                {
-                    auto castExpr = getASTBuilder()->create<BuiltinCastExpr>();
-                    castExpr->type = toType;
-                    castExpr->loc = fromExpr->loc;
-                    castExpr->base = fromExpr;
-                    *outToExpr = castExpr;
-                }
-                return true;
-            }
+            *outCost = kConversionCost_MatrixLayout;
         }
+        if (outToExpr)
+        {
+            auto castExpr = getASTBuilder()->create<BuiltinCastExpr>();
+            castExpr->type = toType;
+            castExpr->loc = fromExpr->loc;
+            castExpr->base = fromExpr;
+            *outToExpr = castExpr;
+        }
+        return true;
     }
 
     // We allow a value of a `struct` type to be coerced to a function
